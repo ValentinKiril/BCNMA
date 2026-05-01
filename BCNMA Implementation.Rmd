@@ -1,0 +1,695 @@
+---
+title: "BCNMA Example Implementation"
+author: "Valentin Kirilenko"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE)
+```
+
+This R markdown file illustrates the implementation of the various functions in
+the BCNMA package on some simulated data. The various settings of the functions
+are briefly discussed as the functions are implemented, and the outputs of the
+functions are explored as well.
+
+```{r, echo = FALSE}
+library(tidyverse)
+library(ggplot2)
+library(LaplacesDemon)
+library(boot)
+library(rstan)
+library(posterior)
+library(igraph)
+library(networkD3)
+library(UpSetR)
+
+source("BCNMA_functions.r")
+model <- stan_model("Master.stan")
+```
+
+## Generating Data
+
+We first generate some data on which BCNMA will be implememnted. This will be a
+nice scenario, with lots of data, so that the estimates should be accurate.
+The outcome of interest will be some binary event, so that the data will report
+a log odds for each study, and its standard error. 
+The components that will be worked with are a placebo "p", and active components
+"A", "B", and "C". The respective log odds of the event occuring are 0, -1.5,
+0.5, and 1.0. The placebo is considered to be the baseline outcome, so that the
+effects of other components are compared against the outcome under "p".
+15 studies with a random number of treatment arms (maximum of 6) in each one will
+be created. Each study will have 1600 observations, with the observations randomly
+assigned to each treatment arm. There is one continuous covariate, called "X",
+that will be used for meta regression, with a coefficient of 0.5 on the log odds
+scale. The between study variance is set at 0.3. 
+Outcomes of all the observations are then generated under their treatments,
+then the log odds of the event occuring are reported in a dataframe.
+
+```{r, echo=FALSE}
+
+set.seed(123)
+
+J_tru = 20            # 15 Studies
+max_trt_arms = 6      # Maximum of 6 treatment arms per study
+N = 1000              # Number of observations per study
+True_Beta = 0.5       # Meta regression coefficient
+True_Sigma = 0.3      # Between-study variance
+
+## ------------------------------------------------------------------------- ##
+## --------------------------------- Setup --------------------------------- ##
+## ------------------------------------------------------------------------- ##
+
+
+# True effects (logit scale) under individual components. The diagonals are the
+# effects of components "p", "A", "B", "C", while the off-diagonals are the
+# interactions between components
+E = matrix(c(0.0, 0.0, 0.0, 0.0,
+             0.0, -1.5, 0.0, 0.0,
+             0.0, 0.0, 0.5, 0.0,
+             0.0, 0.0, 0.0, 1.0),
+           nrow = 4, ncol = 4, byrow = TRUE)
+E = as.data.frame(E)
+colnames(E) = rownames(E) = c("p", "A", "B", "C")
+
+# log odds function to help generate data
+logOdds = function(x, Ind) { return(log(mean(x[Ind])/(1-mean(x[Ind])))) }
+
+# Data generator
+Gen_Data <- function(B, C, N = 1000000) {
+    Data = data.frame(LogOdds = c(), Stnd_Err = c())
+
+    # keep track of number of trt  (equiv the num of rows in B)
+    Total_arms = 0
+
+    # Loop through each study to generate data
+    for (j in 1:J) {
+
+      # Study specific effects
+      SSE = matrix(c(0), nrow = nrow(E), ncol = ncol(E))
+      for (i in 1:(nrow(E))) {
+        for (k in i:ncol(E)) {
+          SSE[i,k] = rnorm(1, mean = E[i,k], sd = True_Sigma)
+        }
+      }
+      SSE = as.data.frame(SSE)
+      colnames(SSE) = rownames(SSE) = colnames(E)
+      #SSE = E
+      # Find baseline and second arm treatments for a row in B,
+      # baseline treatment number recorded as Baseline,
+      # second arm treatment recorded as Treat_2
+      B_j = B[(Total_arms + 1):(Total_arms + Trt_Arms[j]), ]
+
+      # Assign treatment
+      Assign_Treat = rep(1:Trt_Arms[j], floor(N/Trt_Arms[j]))
+      if (N%%Trt_Arms[j] > 0) {
+        Assign_Treat = append(Assign_Treat, 1:(N%%Trt_Arms[j]))
+      }
+
+      # Random covariate, based on study
+      X = c()
+      for (i in 1:N) {
+        X[i] = Covar[(Total_arms + 1):(Total_arms + Trt_Arms[j])][Assign_Treat[i]]
+      }
+
+      # Generate outcomes, given treatment assignment
+      # Helper logic matrix (TRUE if trt arm contains component)
+      Logic = ifelse(B_j%*%C == 1, TRUE, FALSE)
+
+      # Generate outcomes under each treatment arm
+      All_Outcomes = matrix(c(0), nrow = N, ncol = Trt_Arms[j])
+      for (i in 1:Trt_Arms[j]) {
+        All_Outcomes[ ,i] = sample(0:1, N,
+                                   prob = c(1 - invlogit(sum(SSE[comps[Logic[i, ]],                                                                 comps[Logic[i, ]]]) + True_Beta*X[i]),
+                                            invlogit(sum(SSE[comps[Logic[i, ]],                                                          comps[Logic[i, ]]]) + True_Beta*X[i])),
+                                   replace = TRUE)
+      }
+
+      # Observed outcomes
+      Obs_Outcome = rep(0, N)
+      for (i in 1:N) {
+        Obs_Outcome[i] = All_Outcomes[i, Assign_Treat[i]]
+      }
+
+      # Collect data
+      Avg_Outcome = c()
+      Stnd_Err = c()
+      SSCovar = c()
+      for (i in 1:Trt_Arms[j]) {
+        Avg_Outcome[i] = logOdds(Obs_Outcome[Assign_Treat == i])
+        Stnd_Err[i] = sd(boot(Obs_Outcome[Assign_Treat == i], logOdds, R=300)$t)
+        SSCovar[i] = mean(X[Assign_Treat == i])
+      }
+      
+      Study = data.frame(LogOdds = Avg_Outcome, Stnd_Err = Stnd_Err, X = SSCovar)
+      Data = rbind(Data, Study)
+      
+      Total_arms = Total_arms + Trt_Arms[j]
+
+    }
+    
+    return(Data)
+}
+
+# Possible treatments
+possible_trts = c("p", "A", "B", "C", "A+B", "A+C", "B+C", "A+B+C")
+
+# Create random study order, study treatments, and study reference treatments
+Study_Order = c()
+Study_Trts = c()
+for (i in 1:J_tru) {
+    s = paste0("s", i)
+    rand = sample(1:max_trt_arms, 1)
+    Study_Order = append(Study_Order, rep(s, rand))
+    trt_arms = sample(possible_trts, rand, replace = FALSE)
+    # require that every study has placebo arm
+    #trt_arms[1] = "p"
+    Study_Trts = append(Study_Trts, trt_arms)
+  }
+Study_Refs = rep(NA, length(Study_Trts))
+Covar = rnorm(J_tru*max_trt_arms, 0, 0.5)
+
+# Find unique treatments and all components
+all_trts = unique(Study_Trts)
+comps = paste(all_trts, collapse = "+")
+comps = unique(strsplit(comps, split="\\+")[[1]][strsplit(comps,
+                                                            split="\\+")[[1]]!="\\+"])
+# Use treatments to create C matrix for data generation
+Create_C = function(all_trts) {
+    T = length(all_trts)
+    #ref_loc = which(comps == reference)
+    C = matrix(c(0), ncol = length(comps), nrow = T)
+    for (i in 1:T) {
+      for (j in 1:length(comps)) {
+        if (comps[j] %in% strsplit(all_trts[i], split="\\+")[[1]]) {
+          C[i, j] = 1
+        } else {
+          C[i, j] = 0
+        }
+      }
+    }
+    return(list(C=C, c=length(comps)))
+  }
+C = Create_C(all_trts)$C     # C matrix
+c = Create_C(all_trts)$c     # number of components
+
+# Use treatments and study order to create B matrix for data generation
+Create_B = function(all_trts, Study_Trts, Study_Order) {
+    T = length(all_trts)
+    B = matrix(c(0), nrow = length(Study_Order), ncol = T)
+    for (i in 1:length(Study_Order)) {
+      for (j in 1:T) {
+        if (all_trts[j] == Study_Trts[i]) {
+          B[i,j] = 1
+        } else {
+          B[i,j] = 0
+        }
+      }
+    }
+    return(B)
+  }
+J = length(unique(Study_Order))    # Number of studies
+T = length(all_trts)               # Number of treatments
+B = Create_B(all_trts, Study_Trts, Study_Order)    # B matrix
+
+# Treatment arm variable used by data generator function
+Create_Trt_Arms = function(Study_Order) {
+    Trt_Arms = c()
+    studies = unique(Study_Order)
+    for (i in 1:length(studies)) {
+      Trt_Arms[i] = sum(studies[i] == Study_Order)
+    }
+    return(Trt_Arms)
+  }
+Trt_Arms = Create_Trt_Arms(Study_Order)
+
+# True component effects (relative to reference), to be used for plots later
+True_CompEfx = c()
+for (I in comps) {
+    True_CompEfx = append(True_CompEfx, E[I,I])
+  }
+for (I in (extract_comps(Study_Trts)$Interactions)) {
+    if (!(I %in% comps)) {
+      s = strsplit(I, split = "\\*")[[1]]
+      True_CompEfx = append(True_CompEfx, sum(E[s,s]))
+      for (t in s) {
+        True_CompEfx[length(True_CompEfx)] = True_CompEfx[length(True_CompEfx)] - E[t,t]
+      }
+    }
+}
+
+
+# Generate Data
+Data = Gen_Data(B, C, N=N)
+# If the standard error failed, just replace with average standard error
+for (i in 1:nrow(Data)) {
+    if (is.na(Data[i,2])) {
+      Data[i,2] = mean(Data[!is.na(Data[,2]),2])
+    }
+}
+names(Data) = c("Outcome", "Conjugate", "X")
+
+
+True_TrtEfx = c()
+# True treatment effects, to be used for plots later
+for (t in all_trts) {
+  s = strsplit(t, split = "\\+")[[1]]
+  True_TrtEfx = append(True_TrtEfx, sum(E[s,s]))
+}
+
+```
+
+The data produced consists of a number of objects. The first is a data frame
+"Data", that reports the log odds and standard error for each treatment arm of
+each study. It also contains a column called "X", with the average value of the
+"X" covariate observed in each treatment arm of each study.
+Another object is a character vector "Study_Trts" that reports the
+primary treatment used in each treatment arm. Note that the order of treatments
+in "Study_Trts" must match the order of observations in "Data", so that each
+reported outcome is lined up with its treatment. Similarly, the character vector
+"Study_Refs" contains the reference treatments against which each primary
+treatment arm is compared. Note that in this example, the "Data" is reporting the
+absolute value of the outcome, rather than its comparison against some reference,
+so that "Study_Refs" are all NAs in this example. Finally, the character vector
+"Study_Order" lists the names of the studies - in this example, the labels were
+simply "s1" for study 1, "s2" for study 2, and so on. This vector allows the
+BCNMA function to group together the treatment arms by study, so the order of
+"Study_Order" must correctly match with the order of outcomes observed in "Data".
+
+
+## The 'bcnma' Function
+
+The function 'bcnma' is the workhorse of the BCNMA package, taking in the data
+and fitting the BCNMA model via stan, and presenting the results. Here, we'll
+cover the basic inputs of this function, and its various outputs for visualizing
+the estimated effects.
+
+# Inputs
+
+With data in hand, the BCNMA function can now be implemented:
+
+```{r, echo = TRUE}
+
+# Implementing the 'bcnma' function
+Output <- bcnma(Data=Data, Study_Trts=Study_Trts, Study_Order=Study_Order,
+                Study_Refs = NA, X_cont_names = c("X"),
+                X_cat_names = NA, type = "logodds", baseline = "p",
+                base_interact = FALSE, fixed_efx = FALSE, base_fixed_efx = FALSE,
+                Interact_terms = TRUE, sig_prior_dist = 1,
+                Prior_Params = list(B = 5, mu_sd_prior = 6),
+                suppress_Int = TRUE, Outcome_Names = NA,
+                stan_settings = list(chains = 4, warmup = 5000, iter = 10000,
+                thin = 1, seed = 123, control = list(adapt_delta = 0.95)))
+
+```
+
+The observed outcomes "Data", primary treatments "Study_Trts", reference
+treatments "Study_Refs", and the study labels "Study_Order" are all inputed as
+you'd expect.
+
+The input ' X_cont_names = c("X") ' specifies that there is
+one covariate to be used in meta regression, with name "X" - the BCNMA function
+automatically looks for this name in the "Data" input. The ' X_cat_names = NA '
+input specifies that there are no categorical variables used for meta
+regression. 
+
+The ' type = "logodds" ' input specifies that the outcome of
+interest is a log odds. 
+
+The ' baseline = "p" ' input specifies that the
+component effects will be compared against the placebo outcome. Therefore, when
+the results are computed and presented, the various effects will be relative to
+the outcome observed under the placebo. 
+
+The ' base_interact = FALSE ' input specifies that interactions between the
+baseline component and the other components will be ommited from the model.
+
+The ' fixed_efx = FALSE ' input specifies that a random effects model is used,
+rather than a fixed effects model, for components other than the baseline component.
+
+The ' base_fixed_efx = FALSE ' input specifies that a random effects model is used,
+rather than a fixed effects model, for the baseline component.
+
+The ' Interact_terms = TRUE ' input specifies that interactions between
+components are included in the model - note that the interactions between the
+various components and the baseline component is handled separately, by the
+previous input.
+
+The ' sig_prior_dist = 1 ' input specifies that a uniform prior is placed on
+the between study variance. See manual for other options for the distribution.
+
+The 'Prior_Params' input specifies the prior distribution on the population
+average component effects, 'mu_sd_prior = 6', and the hyperparameter on the
+between study variance, 'B = 5'.
+
+The ' suppress_Int = TRUE ' input indicates that non identifiable interactions
+be removed from the model.
+
+The ' Outcome_Names = NA ' input is used for ordinal type data, thus is not
+applicable in this example, and left as NA.
+
+The ' stan_settings ' input is supplied a list of stan settings to be used for
+obtaining draws from the posterior distribution of the parameters. 
+
+
+# Outputs
+
+The outputs of the BCNMA function generally describe the component and treatment
+effects, at both the population and study-specific level, the between study
+variance and meta regression coefficients, and DIC value. The 'component_efxs'
+and 'component_efxs_plot' provide a table and plot, respectively, of the
+estimated component effects. Below is the plot of the estimated population
+average component effects, with additional markers added to visualize the true
+component effects. Note that these component effects are relative to the
+outcome under the placebo "p", as was specified with the 'baseline' setting
+in the BCNMA function. For component "p", it is the outcome observed under "p"
+that is estimated and reported.
+
+```{r, echo = TRUE}
+
+# table of component effects
+Output$component_efxs
+
+# plot of component effects
+Output$component_efxs_plot +
+geom_point(aes(x = c(0, -1.5, 1.0, 0.5, 0, 0, 0),
+               y = 1:7), color = "purple", shape = 17, size = 2.3)
+
+```
+
+Similarly, the outputs 'abs_trt_outcome' and 'abs_trt_outcome_plot' provide the
+table and plot of the estimates of the population average treatment outcomes.
+Note that these are the treatments that were observed in the studies; a
+separate function allows for inference on component combinations that were not
+necessarily observed in the studies, discussed later.
+Note that these are the absolute outcomes, rather than relative to a particular
+baseline treatment.
+
+```{r, echo = TRUE}
+
+# plot of estimated population average outcomes under each treatment
+Output$abs_trt_outcome_plot +
+geom_point(aes(x = c(-0.5, 0.5, -1.5, 1.0, 1.5, 0, 0, -1.0),
+               y = 1:8), color = "purple", shape = 17, size = 2.3)
+
+Output$abs_trt_outcome
+
+```
+
+Alternatively, the outputs 'rel_trt_efx' and 'rel_trt_efx_plot' provide the
+table and plot of the estimates of the population average treatment effects,
+relative to the baseline treatment. In the plot below, you will note that the
+relative estimated effect of the placebo is 0, with no confidence interval: this
+is to be expected, given the effect of a treatment relative to itself is 0.
+
+```{r, echo = TRUE}
+
+Output$rel_trt_efx_plot +
+geom_point(aes(x = c(-0.5, 0.5, -1.5, 1.0, 1.5, 0, 0, -1.0),
+               y = 1:8), color = "purple", shape = 17, size = 2.3)
+
+```
+
+Study specific effects are also supplied for both component effects, and
+outcomes under the various treatments. For the study specific component effects,
+the outputs 'SSCompEfxs_tables' and 'SSCompEfxs_plots' provide the tables and
+plots, respectively. These objects are lists of data frames and plots,
+for the various components. The outputs 'SSTrtEfxs_tables' and 'SSTrtEfxs_plots'
+provide the study specific treatment outcomes. Note that these are the absolute
+outcomes of the treatments, rather than effects relative to the baseline. The
+objects 'SSTrtEfxs_tables' and 'SSTrtEfxs_plots' are lists of data frames and
+plots, respectively, for all the treatments.
+In this example, the study specific outcomes for treatment "A+B" are seen below:
+
+```{r, echo = TRUE}
+
+# Study specific outcome under treatment "A+B"
+Output$SSTrtEfxs_plots[["A+B"]]
+
+```
+
+We expect to see some discrepency between estimates and observed values in the
+plot above, as there is a covariate which throws off the observed values a bit. 
+The study specific treatment outcome plots take the form of forest plots.
+The purple box scales in size essentially with the power for the treatment arm:
+if the precision / sample size of the treatment arm is larger, the purple box
+will also be larger.
+
+The deviance information criterion (DIC) value is also supplied:
+```{r, echo = TRUE}
+
+# The DIC value of the model
+Output$dic
+
+```
+
+This value may be used for model selection, specifically for selecting among
+Bayesian hierarchical models.
+
+Tables of the estimated between study variance and meta regression coefficients
+are supplied, obtained via the objects 'Sigma_Table' and 'Beta_cont_Table':
+```{r, echo = TRUE}
+
+Inter_Study_Var = Output$Sigma_Table
+
+Meta_Reg_coef = Output$Beta_cont_Table
+
+rbind(Inter_Study_Var, Meta_Reg_coef)
+
+```
+
+The code above combined the two data frames for presentation, but the function
+itself outputs these data frames separately. Note that if multiple continuous
+covariates were used for meta regression, 'Beta_cont_Table' is a list with a
+data frame per covariate. If categorical covariates were used for meta regression,
+these would be obtained with 'Beta_cat_Tables'.
+
+
+## The 'Relative_Efx' Function
+
+The 'bcnma' function, by default, will provide component and treatment effects
+relative to the selected baseline: in this example, these effects were reported
+relative to the placebo "p". However, an investigator may also be interested in
+inference on the relative effects between arbitrary components and treatments,
+rather than just against the baseline. The 'Relative_Efx' function provides
+effects between any combination of components.
+
+
+Suppose we would like to compare the effect of treatment "C" against treatment
+"A", and treatment "B+C" against treatment "A+B". The 'Relative_Efx' function is
+implemented as follows:
+
+```{r, echo = TRUE}
+
+# Store the output of the 'Relative_Efx' function
+relative_trt_efx <- Relative_Efx(bcnma = Output, treatments = c("A", "B+C"),
+                                 relative_to = c("p", "p"))
+
+```
+
+The output of the 'bcnma' function must be supplied. The 'treatments' argument
+is a character vector of treatments (or individual components) whose effect is
+of interest. The 'relative_to' argument is a character vector of treatments
+against which the primary treatments are compared to.
+
+The input ' X_cont_names = c("X") ' specifies that there is one covariate to be
+used in meta regression, with name "X" - the BCNMA function automatically looks
+for this name in the "Data" input. The ' X_cat_names = NA ' input specifies that
+there are no categorical variables used for meta regression.
+
+```{r, echo = TRUE}
+
+# 'Relative_Efx' creates a data frame:
+relative_trt_efx
+
+```
+
+The output is a simple data frame of the estimated treatment effects, relative to
+the reference treatments, and the corresponding confidence level.
+
+
+## The 'sucra' Function
+
+The 'sucra' function ranks the component and treatment effects, outputing both
+tables and plots. Its implementation is simple:
+
+```{r, echo = TRUE}
+
+# Implementing the 'sucra' function
+SUCRA <- sucra(bcnma = Output, lower = "worse")
+
+```
+
+The ' bcnma = Output ' input feeds the 'sucra' function the ouput of the 'bcnma'
+function, while the ' lower = "worse" ' input specifies whether lower effects
+are worse or better (the argument 'lower' must be either "worse" or "better").
+
+The outputs of 'sucra' consist of a table and plot of the component effect sucra
+values, and a table and plot of the treatment effect sucra values. Note that as
+before, the effects are relative to the baseline.
+
+```{r, echo = TRUE}
+
+# The outputs of 'sucra':
+SUCRA$component
+SUCRA$component_plot
+SUCRA$treatment
+SUCRA$treatment_plot
+
+```
+
+In this example, we can see that treatments including the component "A" generally
+do poorly, which is consistent with the large negative log odds that was
+estimated for the effect of "A".
+
+
+## The 'network' Function
+
+This function produces networks to visualize the treatment comparisons. It is
+implemented as follows:
+
+```{r, echo = TRUE}
+
+# Implementing the 'network' function
+Network = network(Study_Trts = Study_Trts, Study_Refs = Study_Refs,
+                  Study_Order = Study_Order, Data = Data, type = "logodds")
+
+```
+
+This function takes in the primary and reference treatments 'Study_Trts' and
+'Study_Refs', the study labels 'Study_Order', the data 'Data', and the type of
+outcome reported by the studies. This is the same data that is input into the
+'bcnma' function.
+
+The outputs of this function include a couple of graphs to visualize the network,
+'graph' and 'Weighted_Graph'.
+
+```{r, echo = TRUE}
+
+# The interactive network
+Network$graph
+
+```
+
+Additionally, the 'network' function includes an upset plot to visualize the
+frequencies and combinations of components.
+
+```{r, echo=TRUE}
+
+# The upset plot
+Network$upset
+
+```
+
+
+## The 'Comp_Results_select' and 'Trt_Results_select' Functions
+
+These functions allow you to select specific components or treatments and obtain
+their estimated effects. 'Comp_Results_select' is likely an unecessary function,
+as it specializes in just the component effects, while 'Trt_Results_select' allows
+for both individual components as well as their combinations.
+
+Both functions require the output of the 'bcnma' function, and a character vector
+of components and/or their combinations. For example, the following implementation
+of 'Comp_Results_select' selects the effects for components "p", "A", and "B",
+while 'Trt_Results_select' is used to select treatments "p+B" and "p+B+C",
+in addition to placebo by itself. Note that "p+B" and "p+B+C" were not treatments
+that were administered in the generated data, but their effects are still obtainable
+using their components.
+
+
+```{r, echo=TRUE}
+
+# Implementing the 'Comp_Results_select' and 'Trt_Results_select' functions
+Selected_Comps = Comp_Results_select(bcnma = Output, Select_names = c("p", "A", "B"))
+Selected_Trts = Trt_Results_select(bcnma = Output, Select_names = c("p", "p+B", "p+B+C"))
+
+```
+
+The outputs of 'Selected_Comps' include 'Table' and 'plot', which provide the
+table and plot of the estimated component effects and their 95% intervals. This
+function also includes study specific effects, via 'SSCompEfxs_tables' and
+'SSCompEfxs_plots'.
+
+```{r, echo=TRUE}
+
+# The plot and table of estimated component effects of "p", "A", "B"
+Selected_Comps$plot
+Selected_Comps$Table
+
+```
+
+The outputs of 'Selected_Trts' include 'Abs_Efx_Table' and 'Abs_Efx_plot', which
+provide the table and plot of the estimated outcomes under the treatment and
+their 95% intervals. Alternatively, the outputs 'Rel_Efx_Table' and 'Rel_Efx_plot'
+provide the estimates for the treatment effects relative to the baseline.
+'Selected_Trts' does NOT currently provide study specific effects.
+
+```{r, echo=TRUE}
+
+# Obtaining the relative treatment effects
+Selected_Trts$Rel_Efx_plot
+Selected_Trts$Rel_Efx_Table
+
+```
+
+
+## The 'diagnostics' Function
+
+The 'diagnostics' function obtains a number of diagnostics relavent to MCMC
+sampling, including Gelman-Rubin diagnostic values, ACF plots, ESS values,
+and histograms of posterior draws. This function simply takes in the output of
+the 'bcnma' function:
+
+```{r, echo=TRUE}
+
+# The diagnostics function
+Diagnostics = diagnostics(bcnma = Output)
+
+```
+
+The output of this function is a list that includes the lists 'trace_plots',
+'acf_plots', 'distributions', 'Rhat_ESS', and 'divergences'.
+
+'trace_plots', 'acf_plots', and 'distributions' are grouped by parameters. These
+groups are 'Mu' for population average component effects, 'SSMu' for study-
+specific component effects, 'Sigma' for between study variance, 'Beta_cont' for
+meta regression coefficients of continuous covariates, 'Beta_cat' for
+meta regression coefficients of categorical covariates, 'Trt_Effects' for
+treatment outcomes, 'Rel_Trt_Efx' for treatment effects relative to the baseline,
+and 'SSTrt_Effects' for study specific treatment outcomes.
+Each one of these groups are then further broken down into individual parameters.
+For example, the various diagnostics for population average component effect of
+"A" are obtained as follows:
+
+```{r, echo=TRUE}
+
+# The diagnostics for population average effect of component "A"
+Diagnostics$trace_plots$Mu$A
+acf(Diagnostics$acf_plots$Mu$A)
+Diagnostics$distributions$Mu$A
+
+```
+
+I couldn't figure out a good way to store the acf plots produced by the acf
+function, so the acf object in the diagnostic output
+(like Diagnostics$\text{acf_plots}$Mu$A) is actually just draws of that parameter,
+which can then be thrown into the acf function (see above code).
+
+The Rhat values (Gelman-Rubin daignostics), bulk effective sample sizes, and
+tail effective sample sizes are all grouped together into one data frame:
+
+```{r, echo=TRUE}
+
+# Rhat values, bulk effective sample sizes (bulk ESS), and
+# tail effective sample sizes (tail ESS) for all parameters
+Diagnostics$Rhat_ESS
+
+```
+
+Finally, the 'divergences' output of diagnostics is a integer informing on the
+number of divergences that occured while stan obtained draws from the posterior
+distribution.
